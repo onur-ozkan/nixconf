@@ -53,6 +53,52 @@ function M.root(directory, callback)
     end)
 end
 
+local function submodules(base, root, callback)
+    local queue, seen, repositories, failure = { base }, { [base] = true }, {}
+    local function scan(i)
+        local repo = queue[i]
+        if not repo then
+            if root ~= base and not vim.tbl_contains(repositories, root) then repositories[#repositories + 1] = root end
+            table.sort(repositories)
+            table.insert(repositories, 1, base)
+            callback(root, repositories, failure)
+            return
+        end
+        -- Query each index separately so a broken checkout cannot hide its siblings.
+        M.run(repo, { 'ls-files', '--stage', '-z' }, function(output)
+            if output.code == 0 then
+                if repo ~= base then repositories[#repositories + 1] = repo end
+                for record in output.stdout:gmatch('([^%z]+)%z') do
+                    local path = record:match('^160000 %x+ [0-3]\t(.+)$')
+                    local child = path and vim.fs.joinpath(repo, path)
+                    if child and not seen[child] and vim.uv.fs_stat(vim.fs.joinpath(child, '.git')) then
+                        seen[child] = true
+                        queue[#queue + 1] = child
+                    end
+                end
+            else
+                failure = failure or output
+            end
+            scan(i + 1)
+        end)
+    end
+    scan(1)
+end
+
+function M.repositories(directory, callback)
+    M.root(directory, function(root, err)
+        if not root then callback(nil, nil, err); return end
+        local function discover(repo)
+            M.run(repo, { 'rev-parse', '--show-superproject-working-tree' }, function(output)
+                local parent = output.stdout:gsub('\n$', '')
+                if output.code == 0 and parent ~= '' then discover(parent)
+                else submodules(repo, root, callback) end
+            end)
+        end
+        discover(root)
+    end)
+end
+
 function M.read(root, path, base, callback, cache)
     cache = cache or {}
     -- NUL-delimited batch lookup handles absent/unborn revisions and unusual

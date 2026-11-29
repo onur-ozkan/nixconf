@@ -1,6 +1,9 @@
 local nvim_api = require 'nvim-tree.api'
 local layout = require 'sidebar_layout'
+local style = require 'sidebar_style'
 local M = {}
+local selection_namespace = vim.api.nvim_create_namespace('NvimTreeSelection')
+local selected_buf, selected_path, selected_row
 
 local ignored_paths = vim.tbl_map(function(path)
     return '^' .. vim.pesc(path) .. '$'
@@ -166,25 +169,41 @@ nvim_api.events.subscribe(nvim_api.events.Event.TreePreOpen, function()
 end)
 nvim_api.events.subscribe(nvim_api.events.Event.TreeOpen, function() layout.finish() end)
 
+local function mark_editor_file(win, redrawn)
+    if not win or not vim.api.nvim_win_is_valid(win) then return end
+    local buf = vim.api.nvim_win_get_buf(win)
+    local tab = vim.api.nvim_win_get_tabpage(win)
+    local editor = layout.editor(tab, vim.api.nvim_get_current_win())
+    local path = layout.is_editor(editor, tab) and vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(editor))
+    if not redrawn and buf == selected_buf and path == selected_path then return selected_row end
+    selected_buf, selected_path, selected_row = buf, path, nil
+    vim.api.nvim_buf_clear_namespace(buf, selection_namespace, 0, -1)
+    local real = path and vim.uv.fs_realpath(path)
+    -- Use the renderer's node-to-line map (handles hidden nodes and the root header).
+    local core = require 'nvim-tree.core'
+    local explorer = core.get_explorer()
+    if not real or not explorer then return end
+    for row, node in pairs(explorer:get_nodes_by_line(core.get_nodes_starting_line())) do
+        if node.absolute_path == real or node.link_to == real then
+            selected_row = row
+            style.select(buf, selection_namespace, row)
+            return row
+        end
+    end
+end
+
+nvim_api.events.subscribe(nvim_api.events.Event.TreeRendered, function(event) mark_editor_file(event.winnr, true) end)
+
 -- Synchronize an existing browser without opening it or stealing focus.
 function M.review(review)
     local win = nvim_api.tree.winid()
-    if not win or not vim.api.nvim_win_is_valid(win) then return end
-    if not review then vim.wo[win].cursorline = true; return end
+    if mark_editor_file(win) or not win or not review then return end
     local path = vim.fs.joinpath(review.root, review.path)
-    local real = vim.uv.fs_realpath(path)
-    local function located()
-        return real and vim.api.nvim_win_call(win, function()
-            local node = nvim_api.tree.get_node_under_cursor()
-            return node and node.absolute_path and vim.uv.fs_realpath(node.absolute_path) == real or false
-        end)
-    end
-    if real and not located() then
+    if vim.uv.fs_realpath(path) then
         local relative = vim.fs.relpath(vim.api.nvim_win_call(win, vim.fn.getcwd), path)
         if not relative or relative:match('^%.%./') then nvim_api.tree.change_root(review.root) end
         nvim_api.tree.find_file({ buf = review.buf, open = false, focus = false, update_root = false })
     end
-    vim.wo[win].cursorline = not not located()
 end
 
 return M

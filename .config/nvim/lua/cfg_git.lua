@@ -5,6 +5,7 @@ local revert = require 'git_revert'
 local layout = require 'sidebar_layout'
 local summary = require 'git_summary'
 local review = require 'git_review'
+local style = require 'sidebar_style'
 local git = git_files.run
 local sections = { 'staged', 'unstaged' }
 local panels, opening = {}, {}
@@ -12,7 +13,7 @@ local namespace = vim.api.nvim_create_namespace('GitChanges')
 local selection_namespace = vim.api.nvim_create_namespace('GitSelection')
 local group = vim.api.nvim_create_augroup('GitChanges', { clear = true })
 local timer, refresh_scheduled
-local update_selection, selection_pending
+local update_selection, follow_editor, selection_pending
 local function schedule_selection()
     if selection_pending then return end
     selection_pending = true
@@ -42,7 +43,7 @@ local function selected(panel)
 end
 
 local function file_entry(row)
-    if row and not row.children then return row end
+    if row and row.section and not row.children then return row end
 end
 
 local function path_key(section, path, directory)
@@ -50,25 +51,33 @@ local function path_key(section, path, directory)
 end
 
 local function row_key(row)
-    if row then return path_key(row.section, row.path, row.children) end
+    if row then return row.repository or path_key(row.section, row.path, row.children) end
+end
+
+local function focused_row(panel, rows, reviewed)
+    local path = panel.focus_path
+    if panel.focus_root == panel.root and path then
+        if reviewed and reviewed.root == panel.root and reviewed.path == path then
+            local row = rows[row_key(reviewed)]
+            if row then return row end
+        end
+        return rows[path_key('unstaged', path)] or rows[path_key('staged', path)]
+    end
 end
 
 update_selection = function()
     local win, tab = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_tabpage()
     local panel = panels[tab]
-    local active = review.current() or (panel and panel.win == win and panel.preview)
-    if not review.valid(active) then active = nil end
+    if panel then follow_editor(panel, win) end
+    local active = review.current()
     for owner, panel in pairs(panels) do
         if vim.api.nvim_win_is_valid(panel.win) and vim.api.nvim_buf_is_valid(panel.buf) then
-            vim.wo[panel.win].cursorline = panel.win == win
             vim.api.nvim_buf_clear_namespace(panel.buf, selection_namespace, 0, -1)
-            if owner == tab and panel.win ~= win and active and panel.root == active.root then
-                local row = panel.row_by_key[row_key(active)]
-                if row then
-                    vim.api.nvim_buf_set_extmark(panel.buf, selection_namespace, row - 1, 0, {
-                        end_row = row, hl_group = 'SidebarSelection', hl_eol = true,
-                    })
-                end
+            if owner == tab then
+                local rows = panel.row_by_key
+                local reviewed = active or panel.focus_review
+                if not review.valid(reviewed) then reviewed = nil end
+                style.select(panel.buf, selection_namespace, focused_row(panel, rows, reviewed))
             end
         end
     end
@@ -85,9 +94,15 @@ local function parent_path(path)
     return path:match('^(.+)/[^/]+/?$') or ''
 end
 
-local function build_trees(changes, collapsed, preferred)
+local function build_trees(changes, collapsed, preferred, reveal)
     local trees = { staged = { children = {} }, unstaged = { children = {} } }
     local folders = {}
+    local function unfold(section, path)
+        while path ~= '' do
+            collapsed[path_key(section, path, true)] = nil
+            path = parent_path(path)
+        end
+    end
     local function children(section, path)
         if path == '' then return trees[section].children end
         local key = path_key(section, path, true)
@@ -95,7 +110,9 @@ local function build_trees(changes, collapsed, preferred)
         local name = path:match('[^/]+$')
         local node = { section = section, path = path, name = name, sort_name = name:lower(), children = {} }
         folders[key] = node
-        table.insert(children(section, parent_path(path)), node)
+        local parent = parent_path(path)
+        table.insert(children(section, parent), node)
+        if key == preferred then unfold(section, parent) end
         return node.children
     end
     local function add(section, change, status)
@@ -103,11 +120,7 @@ local function build_trees(changes, collapsed, preferred)
         table.insert(children(section, path), { section = section, status = status, path = change.path,
             old_path = change.old_path, conflict = change.conflict, submodule = change.submodule, rename = status == 'R',
             name = name, sort_name = name:lower() })
-        if not preferred or path_key(section, change.path) ~= preferred then return end
-        while path ~= '' do
-            collapsed[path_key(section, path, true)] = nil
-            path = parent_path(path)
-        end
+        if change.path == reveal or path_key(section, change.path) == preferred then unfold(section, path) end
     end
     for _, change in ipairs(changes) do
         local x, y = change.x, change.y
@@ -127,14 +140,27 @@ local function build_trees(changes, collapsed, preferred)
     return trees
 end
 
-local function set_lines(panel, lines)
-    vim.api.nvim_buf_clear_namespace(panel.buf, namespace, 0, -1)
-    vim.bo[panel.buf].modifiable = true
-    vim.api.nvim_buf_set_lines(panel.buf, 0, -1, false, lines)
-    vim.bo[panel.buf].modifiable = false
+local function containing_repository(repositories, path)
+    for dir in vim.fs.parents(path) do
+        if repositories[dir] then return repositories[dir] end
+    end
+    return repositories['/']
 end
 
-local function render(panel, preferred)
+local function build_repositories(roots)
+    local repositories, tree = {}, {}
+    for _, root in ipairs(roots) do
+        local parent = containing_repository(repositories, root)
+        local name = parent and vim.fs.relpath(parent.repository, root) or vim.fs.basename(root)
+        local node = { repository = root, parent = parent, name = name ~= '' and name or root }
+        repositories[root] = node
+        if parent then parent.children = parent.children or {} end
+        table.insert(parent and parent.children or tree, node)
+    end
+    return repositories, tree
+end
+
+local function render(panel, preferred, reveal)
     summary.close()
     local cursor = vim.api.nvim_win_get_cursor(panel.win)[1]
     local current = panel.rows[cursor]
@@ -143,7 +169,6 @@ local function render(panel, preferred)
     local arrows = renderer.icons.show.folder_arrow and renderer.icons.glyphs.folder
     local arrow_pad = arrows and renderer.icons.padding.folder_arrow or ''
     local file_pad = arrows and (' ' .. arrow_pad) or ''
-    local first_file
     local function highlight(column, text, group)
         if text ~= '' then highlights[#highlights + 1] = { #lines - 1, column, column + #text, group } end
     end
@@ -152,34 +177,41 @@ local function render(panel, preferred)
         for _, node in ipairs(nodes) do
             local key = row_key(node)
             local name = vim.fn.strtrans(node.name)
-            local open
+            local open, arrow
             if node.children then
-                open = not panel.collapsed[key]
-                local arrow = arrows and (open and arrows.arrow_open or arrows.arrow_closed) or ''
-                local prefix = indent .. arrow .. arrow_pad
+                local collapsed = node.repository and panel.repo_collapsed or panel.collapsed
+                open = not collapsed[key]
+                arrow = arrows and (open and arrows.arrow_open or arrows.arrow_closed) or ''
+            end
+            local prefix = indent .. (arrow and arrow .. arrow_pad or file_pad)
+            if node.repository then
+                local icon = panel.dirty[key] and icons.M .. ' ' or ''
+                lines[#lines + 1] = prefix .. icon .. name
+                highlight(#prefix, icon, 'NvimTreeGitDirty')
+            elseif node.children then
                 local count = ' (' .. node.count .. ')'
                 lines[#lines + 1] = prefix .. name .. count
-                highlight(#indent, arrow, open and 'NvimTreeFolderArrowOpen' or 'NvimTreeFolderArrowClosed')
                 highlight(#prefix, name, open and 'NvimTreeOpenedFolderName' or 'NvimTreeFolderName')
                 highlight(#prefix + #name, count, 'Comment')
             else
-                local prefix = indent .. file_pad .. (icons[node.status] or node.status) .. ' '
+                prefix = prefix .. (icons[node.status] or node.status) .. ' '
                 local from = node.rename and node.old_path and ' <- ' .. vim.fn.strtrans(node.old_path) or ''
                 lines[#lines + 1] = prefix .. name .. (node.submodule and ' [submodule]' or '') .. from
                 if vim.tbl_contains(renderer.special_files, node.name) then
                     highlight(#prefix, name, 'NvimTreeSpecialFile')
                 end
-                first_file = first_file or #lines
             end
+            if arrow then highlight(#indent, arrow, open and 'NvimTreeFolderArrowOpen' or 'NvimTreeFolderArrowClosed') end
             rows[#lines], row_by_key[key] = node, #lines
             if open then draw(node.children, depth + 1) end
         end
     end
-    if panel.submodule_path then
-        lines[1] = 'Submodule: ' .. vim.fn.strtrans(panel.submodule_path)
-        highlight(0, lines[1], 'NvimTreeRootFolder')
-    end
-    for _, section in ipairs(sections) do
+    lines[1] = 'Repositories'
+    highlight(0, lines[1], 'Title')
+    draw(panel.repo_tree, 0)
+    lines[#lines + 1] = ''
+    if not panel.trees then lines[#lines + 1] = 'Loading Git changes...' end
+    for _, section in ipairs(panel.trees and sections or {}) do
         local tree = panel.trees[section]
         local title = section == 'staged' and 'Staged Changes' or 'Unstaged Changes'
         lines[#lines + 1] = title .. ' (' .. tree.count .. ')'
@@ -191,8 +223,10 @@ local function render(panel, preferred)
         end
         lines[#lines + 1] = ''
     end
-    local target = row_by_key[preferred] or row_by_key[row_key(current)]
-    if current and not target then
+    local target = row_by_key[preferred]
+        or (reveal and (focused_row(panel, row_by_key, panel.focus_review) or row_by_key[panel.root]))
+        or row_by_key[row_key(current)]
+    if current and current.section and not target then
         local path = parent_path(current.path)
         while path ~= '' and not target do
             target = row_by_key[path_key(current.section, path, true)]
@@ -200,41 +234,84 @@ local function render(panel, preferred)
         end
     end
     panel.rows, panel.row_by_key = rows, row_by_key
-    set_lines(panel, lines)
+    vim.api.nvim_buf_clear_namespace(panel.buf, namespace, 0, -1)
+    vim.bo[panel.buf].modifiable = true
+    vim.api.nvim_buf_set_lines(panel.buf, 0, -1, false, lines)
+    vim.bo[panel.buf].modifiable = false
     for _, mark in ipairs(highlights) do
         vim.api.nvim_buf_set_extmark(panel.buf, namespace, mark[1], mark[2], {
-            end_col = mark[3], hl_group = mark[4],
+            end_col = mark[3], hl_group = mark[4], priority = vim.hl.priorities.syntax,
         })
     end
-    vim.api.nvim_win_set_cursor(panel.win, { target or (not panel.raw and first_file) or math.min(cursor, #lines), 0 })
+    style.select(panel.buf, namespace, row_by_key[panel.root])
+    vim.api.nvim_win_set_cursor(panel.win, { target or math.min(cursor, #lines), 0 })
     schedule_selection()
 end
 
-local function refresh_panel(panel, data)
-    if panels[panel.tab] ~= panel or panel.mutating or not data or not data.full then return end
-    if data.error then
-        if panel.error ~= data.error.stderr then notify(data.error) end
-        panel.error = data.error.stderr
+local function can_render(panel)
+    return panels[panel.tab] == panel and not panel.mutating
+        and (vim.api.nvim_get_current_win() ~= panel.win or not in_visual_mode())
+end
+
+local function refresh_panel(panel, status)
+    if not status or not status.full or not can_render(panel) then return end
+    if status.error then
+        if panel.error ~= status.error.stderr then notify(status.error) end
+        panel.error = status.error.stderr
         return
     end
     panel.error = nil
-    local preferred = panel.preferred
-    if panel.raw == data.raw and not preferred then return end
-    -- Avoid changing the file rows under an active visual selection.
-    if vim.api.nvim_get_current_win() == panel.win and in_visual_mode() then return end
-    panel.trees = build_trees(data.changes or git_files.changes(data.raw), panel.collapsed, preferred)
-    render(panel, preferred)
-    panel.raw, panel.preferred = data.raw, nil
+    local preferred, reveal = panel.preferred, panel.reveal
+    if panel.raw == status.raw and not preferred and not reveal then return end
+    local row = selected(panel)
+    reveal = reveal and (reveal == 'opening' or vim.api.nvim_get_current_win() ~= panel.win
+        or (row and row.repository == panel.root))
+    local changes = status.changes or git_files.changes(status.raw)
+    panel.trees = build_trees(changes, panel.collapsed, preferred, reveal and panel.focus_path)
+    panel.raw, panel.preferred, panel.reveal = status.raw, nil, nil
+    panel.dirty[panel.root] = status.raw ~= ''
+    render(panel, preferred, reveal)
+end
+
+-- Check inactive repositories one at a time, outside the active status queue.
+local function refresh_dirty(panel)
+    if vim.uv.now() < (panel.dirty_at or 0) or not can_render(panel) then return end
+    panel.dirty_at = math.huge
+    local dirty = {}
+    local function scan(previous)
+        if not can_render(panel) or panel.tab ~= vim.api.nvim_get_current_tabpage() then
+            panel.dirty_at = nil
+            return
+        end
+        local root = next(panel.repositories, previous)
+        if root == panel.root then root = next(panel.repositories, root) end
+        if root then
+            git(root, { 'status', '--porcelain=v2', '-z', '--untracked-files=normal' }, function(output)
+                if output.code == 0 then dirty[root] = output.stdout ~= '' end
+                scan(root)
+            end)
+            return
+        end
+        panel.dirty_at = vim.uv.now() + 6000
+        local changed
+        for repo, value in pairs(dirty) do
+            if repo ~= panel.root and value ~= (panel.dirty[repo] or false) then
+                panel.dirty[repo], changed = value, true
+            end
+        end
+        if changed then render(panel) end
+    end
+    scan()
 end
 
 local function refresh_visible()
     local tab = vim.api.nvim_get_current_tabpage()
     local panel = panels[tab]
-    local root = panel and panel.root
-    local roots = {}
-    if panel and not panel.mutating then roots[root] = true end
-    git_files.refresh(roots, function(data)
-        if panel and panel.root == root then refresh_panel(panel, data[root]) end
+    local root = panel and not panel.mutating and panel.root
+    git_files.refresh(root and { [root] = true }, function(data)
+        if not root or panel.root ~= root then return end
+        refresh_panel(panel, data[root])
+        if tab == vim.api.nvim_get_current_tabpage() then refresh_dirty(panel) end
     end)
     review.refresh()
 end
@@ -248,54 +325,83 @@ local function schedule_refresh()
     end, 100)
 end
 
-local function show_repository(panel, root, path, collapsed, preferred)
-    summary.close()
-    panel.root, panel.submodule_path, panel.collapsed, panel.preferred = root, path, collapsed, preferred
-    panel.raw, panel.error, panel.preview, panel.entering = nil, nil, nil, nil
-    panel.rows, panel.row_by_key = {}, {}
-    set_lines(panel, { 'Loading Git changes...' })
-    schedule_selection()
+local function show_repository(panel, root)
+    panel.root, panel.collapsed, panel.trees = root, {}, nil
+    panel.raw, panel.error, panel.preferred = nil, nil, nil
+    render(panel, root)
     refresh_visible()
 end
 
-local function enter_submodule(panel, entry)
-    if panel.mutating or panel.entering then return end
-    local root, key = panel.root, row_key(entry)
-    local path = vim.fs.joinpath(root, entry.path)
-    local function missing() git_files.error('Submodule is not checked out: ' .. vim.fn.strtrans(entry.path)) end
-    local request = {}
-    panel.entering = request
-    git(path, { 'rev-parse', '--show-toplevel' }, function(output)
-        if panels[panel.tab] ~= panel or panel.entering ~= request then return end
-        panel.entering = nil
-        if panel.mutating or vim.api.nvim_get_current_win() ~= panel.win or row_key(selected(panel)) ~= key then return end
-        if output.code ~= 0 or output.stdout:gsub('\n$', '') ~= path then return missing() end
-        panel.parents[#panel.parents + 1] = { root = root, path = panel.submodule_path, collapsed = panel.collapsed, key = key }
-        local label = panel.submodule_path and panel.submodule_path .. '/' .. entry.path or entry.path
-        show_repository(panel, path, label, {})
-    end)
+local function editor_file(win)
+    if not layout.is_editor(win) then return end
+    local path = vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(win))
+    if path ~= '' and not path:match('^%a[%w+.-]*://') and vim.fn.isdirectory(path) == 0 then return path end
 end
 
-local function leave_submodule(panel)
+local function expand_ancestors(panel, repo)
+    local parent = repo.parent
+    while parent do
+        panel.repo_collapsed[parent.repository] = nil
+        parent = parent.parent
+    end
+end
+
+local function focus_file(panel, path, reviewed)
+    panel.editor_path, panel.focus_root, panel.focus_path, panel.reveal = path, nil, nil, nil
+    panel.focus_review = reviewed
+    if not path then return end
+    local dir = git_files.directory(path)
+    path = vim.fs.joinpath(vim.uv.fs_realpath(dir) or dir, vim.fs.relpath(dir, path))
+    local repo = containing_repository(panel.repositories, path)
+    if not repo then return end
+    panel.focus_root, panel.focus_path = repo.repository, vim.fs.relpath(repo.repository, path)
+    panel.reveal = true
+    expand_ancestors(panel, repo)
+    return repo.repository
+end
+
+follow_editor = function(panel, win)
+    if panel.mutating or not layout.is_editor(win) then return end
+    local path = editor_file(win)
+    panel.editor = win
+    if path == panel.editor_path then panel.focus_review = review.current(); return end
+    local root = focus_file(panel, path, review.current())
+    if not root then return end
+    if root == panel.root then schedule_refresh() else show_repository(panel, root) end
+end
+
+local function toggle_fold(panel, entry)
+    if not entry or not entry.children then return end
+    local folds, key = entry.repository and panel.repo_collapsed or panel.collapsed, row_key(entry)
+    folds[key] = not folds[key] or nil
+    render(panel)
+end
+
+local function open_repository(panel, entry)
     if panel.mutating then return end
-    panel.entering = nil
-    local parent = table.remove(panel.parents)
-    if parent then show_repository(panel, parent.root, parent.path, parent.collapsed, parent.key) end
+    if entry.repository == panel.root then toggle_fold(panel, entry); return end
+    expand_ancestors(panel, entry)
+    panel.repo_collapsed[entry.repository] = nil
+    panel.editor_path, panel.reveal = nil, nil
+    show_repository(panel, entry.repository)
 end
 
 local function open_entry(panel, preview)
     local entry = selected(panel)
     if not entry then return end
+    if preview and (entry.repository or entry.children or entry.submodule) then return end
+    if entry.repository then
+        open_repository(panel, entry)
+        return
+    end
     if entry.children then
-        if not preview then
-            local key = row_key(entry)
-            panel.collapsed[key] = not panel.collapsed[key] or nil
-            render(panel)
-        end
+        toggle_fold(panel, entry)
         return
     end
     if entry.submodule then
-        if preview then summary.open(panel.root, entry, panel.win) else enter_submodule(panel, entry) end
+        local repo = panel.repositories[vim.fs.joinpath(panel.root, entry.path)]
+        if repo then open_repository(panel, repo)
+        else git_files.error('Submodule checkout unavailable: ' .. vim.fn.strtrans(entry.path)) end
         return
     end
     if entry.path:sub(-1) == '/' then return end -- Git lists untracked embedded repositories as directories.
@@ -308,24 +414,33 @@ local function open_entry(panel, preview)
         win = vim.api.nvim_get_current_win()
     end
     panel.editor = win
-    panel.preview = review.open(panel.root, entry, win)
+    review.open(panel.root, entry, win)
     if preview and vim.api.nvim_win_is_valid(panel.win) then vim.api.nvim_set_current_win(panel.win) end
     schedule_selection()
 end
 
 local function toggle_stage(panel)
-    local entry = file_entry(selected(panel))
-    if not entry or panel.mutating then return end
-    if entry.submodule and entry.section == 'unstaged' and entry.status == 'M' and entry.submodule:sub(2, 2) ~= 'C' then
-        git_files.error('Open the submodule to stage changes to its files')
+    local entry = selected(panel)
+    if not entry or not entry.section or panel.mutating then return end
+    local paths = {}
+    local function collect(row)
+        if row.children then
+            for _, child in ipairs(row.children) do collect(child) end
+        elseif not (row.submodule and row.section == 'unstaged' and row.status == 'M' and row.submodule:sub(2, 2) ~= 'C') then
+            paths[#paths + 1] = row.path
+            if row.rename then paths[#paths + 1] = row.old_path end
+        end
+    end
+    collect(entry)
+    if #paths == 0 then
+        git_files.error('Select the submodule under Repositories to stage its files')
         return
     end
     summary.close()
     panel.mutating = true
     git_files.invalidate(panel.root)
-    local args = entry.section == 'staged' and { 'reset', '--quiet', '--' } or { 'add', '--' }
-    table.insert(args, entry.path)
-    if entry.rename then table.insert(args, entry.old_path) end
+    local args = entry.section == 'staged' and { 'reset', '--quiet' } or { 'add' }
+    vim.list_extend(args, { '--pathspec-from-file=-', '--pathspec-file-nul' })
     git(panel.root, args, function(output)
         panel.mutating = false
         git_files.invalidate(panel.root)
@@ -333,10 +448,11 @@ local function toggle_stage(panel)
             notify(output)
         else
             local destination = entry.section == 'staged' and 'unstaged' or 'staged'
-            panel.preferred = path_key(destination, entry.path)
+            panel.preferred = path_key(destination, entry.path, entry.children)
         end
+        schedule_selection()
         refresh_visible()
-    end)
+    end, { stdin = table.concat(paths, '\0') .. '\0' })
 end
 
 local function revert_files(panel)
@@ -361,6 +477,7 @@ local function revert_files(panel)
         panel.mutating = false
         git_files.invalidate(panel.root)
         if err then git_files.error(err) end
+        schedule_selection()
         refresh_visible()
     end, function() return panels[panel.tab] == panel and vim.api.nvim_win_is_valid(panel.win) end)
 end
@@ -392,29 +509,30 @@ function M.toggle()
     local request = {}
     opening[tab] = request
     local editor = layout.editor(tab, vim.api.nvim_get_current_win())
-    local path = vim.api.nvim_buf_get_name(0)
-    local root = vim.fn.getcwd()
-    if layout.is_editor(vim.api.nvim_get_current_win()) and path ~= '' then
-        root = git_files.directory(path)
-    end
-    git_files.root(root, function(repository, err)
+    local reviewed = review.current()
+    local path = editor_file(editor)
+    local directory = path and git_files.directory(path) or vim.fn.getcwd()
+    git_files.repositories(directory, function(repository, repositories, err)
         if opening[tab] ~= request then return end
         opening[tab] = nil
-        if err then notify(err); return end
+        if vim.api.nvim_get_current_tabpage() ~= tab then return end
+        if err then notify(err) end
         if not repository then
-            vim.api.nvim_echo({ { 'Not inside a Git repository', 'Comment' } }, false, {})
+            if not err then vim.api.nvim_echo({ { 'Not inside a Git repository', 'Comment' } }, false, {}) end
             return
         end
-        if vim.api.nvim_get_current_tabpage() ~= tab then return end
         local anchor = layout.prepare(tab, 'gitstatus', editor)
         if anchor then vim.api.nvim_set_current_win(anchor) end
         vim.cmd('topleft ' .. layout.width('gitstatus') .. 'vnew')
         local tree = require('nvim-tree.api').config.global()
+        local nodes, repo_tree = build_repositories(repositories)
         local panel = {
-            tab = tab, root = repository, editor = editor,
+            tab = tab, root = repository, repositories = nodes, repo_tree = repo_tree, editor = editor,
             win = vim.api.nvim_get_current_win(), buf = vim.api.nvim_get_current_buf(),
-            rows = {}, row_by_key = {}, trees = {}, parents = {}, collapsed = {}, win_options = {}, renderer = tree.renderer,
+            rows = {}, row_by_key = {}, collapsed = {}, repo_collapsed = {}, dirty = {}, win_options = {}, renderer = tree.renderer,
         }
+        focus_file(panel, path, reviewed)
+        panel.reveal = 'opening'
         panels[tab] = panel
         vim.w[panel.win].sidebar_width = 40
         vim.api.nvim_buf_set_name(panel.buf, 'git-changes://' .. tab .. '/' .. panel.root)
@@ -432,24 +550,24 @@ function M.toggle()
             panel.win_options[key] = vim.wo[panel.win][key]
             vim.wo[panel.win][key] = value
         end
-        set_lines(panel, { 'Loading Git changes...' })
+        render(panel, repository)
         layout.finish(tab)
         vim.keymap.set('n', '<Esc>', function() close_panel(panel) end,
             { buffer = panel.buf, silent = true, desc = 'Close Git sidebar' })
         for _, key in ipairs({ '<CR>', '<2-LeftMouse>' }) do
             vim.keymap.set('n', key, function() open_entry(panel) end,
-                { buffer = panel.buf, silent = true, desc = 'Toggle folder / enter submodule / open inline diff' })
+                { buffer = panel.buf, silent = true, desc = 'Open repository, folder, or file diff' })
         end
-        vim.keymap.set('n', '-', function() leave_submodule(panel) end,
-            { buffer = panel.buf, silent = true, desc = 'Return to parent repository' })
-        vim.keymap.set('n', '<C-p>', function() open_entry(panel, true) end,
-            { buffer = panel.buf, silent = true, desc = 'Preview inline diff' })
+        vim.keymap.set('n', 'za', function() toggle_fold(panel, selected(panel)) end,
+            { buffer = panel.buf, silent = true, desc = 'Toggle repository / folder fold' })
         vim.keymap.set('n', '<Tab>', function()
             local entry = file_entry(selected(panel))
             if entry then summary.open(panel.root, entry, panel.win) end
         end, { buffer = panel.buf, silent = true, desc = 'Diff summary (Tab / Ctrl+i)' })
+        vim.keymap.set('n', '<C-p>', function() open_entry(panel, true) end,
+            { buffer = panel.buf, silent = true, desc = 'Preview inline diff' })
         vim.keymap.set('n', '<Space>', function() toggle_stage(panel) end,
-            { buffer = panel.buf, silent = true, desc = 'Stage / unstage file' })
+            { buffer = panel.buf, silent = true, desc = 'Stage / unstage file or folder' })
         vim.keymap.set({ 'n', 'x' }, 'X', function() revert_files(panel) end,
             { buffer = panel.buf, silent = true, desc = 'Revert current / selected files' })
         refresh_visible()
@@ -461,7 +579,9 @@ vim.api.nvim_create_autocmd({ 'BufEnter', 'BufWritePost', 'BufFilePost', 'DirCha
     callback = schedule_refresh,
 })
 
-vim.api.nvim_create_autocmd({ 'WinEnter', 'BufEnter', 'TabEnter', 'ColorScheme' }, { group = group, callback = schedule_selection })
+vim.api.nvim_create_autocmd({ 'WinEnter', 'BufEnter', 'BufFilePost', 'TabEnter', 'ColorScheme' }, {
+    group = group, callback = schedule_selection,
+})
 vim.api.nvim_create_autocmd('User', { group = group, pattern = 'GitReviewChanged', callback = schedule_selection })
 
 vim.api.nvim_create_autocmd('WinClosed', {
