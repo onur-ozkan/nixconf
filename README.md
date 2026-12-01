@@ -54,5 +54,4 @@ Scripts under `.local/bin` that I use for my own workflow:
 - `cfreq`: Watches and prints live CPU MHz values from `/proc/cpuinfo`.
 - `next-bg`: Rotates to the next wallpaper in `~/.backgrounds`.
 - `remote-shell`: Syncs the current local project to a configured remote host and opens an SSH shell there.
-- `www`: Opens a URL directly (if input looks like a domain) or searches DuckDuckGo via `dmenu` input.
 - `statusbar/*`: Various scripts used for `dwmblocks` status modules.

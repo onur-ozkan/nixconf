@@ -8,7 +8,7 @@
 
     # DE sources
     dwm-enhanced = {
-      url = "github:onur-ozkan/dwm-enhanced?rev=f0b44af2de6caed9892ade91939464d76716d38b";
+      url = "github:onur-ozkan/dwm-enhanced?rev=80e5373e78e9ce35b4132073c9f15336f6069d3c";
       flake = false;
     };
     st-enhanced = {
@@ -16,7 +16,7 @@
       flake = false;
     };
     dmenu-enhanced = {
-      url = "github:onur-ozkan/dmenu-enhanced?rev=d1d8024cd87bdacfea0f53aa8935cd210fa547e8";
+      url = "github:onur-ozkan/dmenu-enhanced?rev=6925c62b8fb61bbd3edbf7bfbc7558907102702c";
       flake = false;
     };
     dwmblocks-enhanced = {
