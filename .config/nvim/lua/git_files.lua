@@ -53,46 +53,37 @@ function M.root(directory, callback)
     end)
 end
 
-local function submodules(base, root, callback)
-    local queue, seen, repositories, failure = { base }, { [base] = true }, {}
-    local function scan(i)
-        local repo = queue[i]
-        if not repo then
-            if root ~= base and not vim.tbl_contains(repositories, root) then repositories[#repositories + 1] = root end
-            table.sort(repositories)
-            table.insert(repositories, 1, base)
-            callback(root, repositories, failure)
-            return
-        end
-        -- Query each index separately so a broken checkout cannot hide its siblings.
-        M.run(repo, { 'ls-files', '--stage', '-z' }, function(output)
-            if output.code == 0 then
-                if repo ~= base then repositories[#repositories + 1] = repo end
-                for record in output.stdout:gmatch('([^%z]+)%z') do
-                    local path = record:match('^160000 %x+ [0-3]\t(.+)$')
-                    local child = path and vim.fs.joinpath(repo, path)
-                    if child and not seen[child] and vim.uv.fs_stat(vim.fs.joinpath(child, '.git')) then
-                        seen[child] = true
-                        queue[#queue + 1] = child
-                    end
-                end
-            else
-                failure = failure or output
+local function scan_repositories(base, callback)
+    -- Match both .git directories and gitfiles, without walking Git's own storage.
+    run(base, { 'fd', '--hidden', '--no-ignore', '--prune', '--case-sensitive', '--glob', '.git',
+        '--absolute-path', '--format', '{//}', '--print0' }, function(output)
+        local repositories = {}
+        local candidates = output.stdout:gmatch('([^%z]+)%z')
+        local function check_next()
+            local dir = candidates()
+            if not dir then
+                table.sort(repositories)
+                callback(base, repositories, output.code ~= 0 and output or nil)
+                return
             end
-            scan(i + 1)
-        end)
-    end
-    scan(1)
+            M.run(dir, { 'rev-parse', '--git-dir' }, function(result)
+                if result.code == 0 then repositories[#repositories + 1] = dir end
+                check_next()
+            end)
+        end
+        check_next()
+    end)
 end
 
 function M.repositories(directory, callback)
     M.root(directory, function(root, err)
-        if not root then callback(nil, nil, err); return end
+        if err then callback(directory, {}, err); return end
+        if not root then scan_repositories(directory, callback); return end
         local function discover(repo)
             M.run(repo, { 'rev-parse', '--show-superproject-working-tree' }, function(output)
                 local parent = output.stdout:gsub('\n$', '')
                 if output.code == 0 and parent ~= '' then discover(parent)
-                else submodules(repo, root, callback) end
+                else scan_repositories(repo, callback) end
             end)
         end
         discover(root)

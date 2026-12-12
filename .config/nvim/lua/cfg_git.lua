@@ -51,7 +51,7 @@ local function path_key(section, path, directory)
 end
 
 local function row_key(row)
-    if row then return row.repository or path_key(row.section, row.path, row.children) end
+    if row then return row.directory or path_key(row.section, row.path, row.children) end
 end
 
 local function focused_row(panel, rows, reviewed)
@@ -141,23 +141,34 @@ local function build_trees(changes, collapsed, preferred, reveal)
 end
 
 local function containing_repository(repositories, path)
+    if repositories[path] then return repositories[path] end
     for dir in vim.fs.parents(path) do
         if repositories[dir] then return repositories[dir] end
     end
     return repositories['/']
 end
 
-local function build_repositories(roots)
-    local repositories, tree = {}, {}
-    for _, root in ipairs(roots) do
-        local parent = containing_repository(repositories, root)
-        local name = parent and vim.fs.relpath(parent.repository, root) or vim.fs.basename(root)
-        local node = { repository = root, parent = parent, name = name ~= '' and name or root }
-        repositories[root] = node
-        if parent then parent.children = parent.children or {} end
-        table.insert(parent and parent.children or tree, node)
+local function build_repositories(base, roots)
+    local directories, repositories = {}, {}
+    local function directory(path)
+        if directories[path] then return directories[path] end
+        local name = vim.fs.basename(path)
+        local node = { directory = path, name = name ~= '' and name or path }
+        directories[path] = node
+        if path ~= base then
+            local parent = directory(vim.fs.dirname(path))
+            node.parent = parent
+            parent.children = parent.children or {}
+            table.insert(parent.children, node)
+        end
+        return node
     end
-    return repositories, tree
+    for _, root in ipairs(roots) do
+        local node = directory(root)
+        node.repository = root
+        repositories[root] = node
+    end
+    return repositories, { directories[base] }
 end
 
 local function render(panel, preferred, reveal)
@@ -179,7 +190,7 @@ local function render(panel, preferred, reveal)
             local name = vim.fn.strtrans(node.name)
             local open, arrow
             if node.children then
-                local collapsed = node.repository and panel.repo_collapsed or panel.collapsed
+                local collapsed = node.directory and panel.repo_collapsed or panel.collapsed
                 open = not collapsed[key]
                 arrow = arrows and (open and arrows.arrow_open or arrows.arrow_closed) or ''
             end
@@ -189,10 +200,10 @@ local function render(panel, preferred, reveal)
                 lines[#lines + 1] = prefix .. icon .. name
                 highlight(#prefix, icon, 'NvimTreeGitDirty')
             elseif node.children then
-                local count = ' (' .. node.count .. ')'
-                lines[#lines + 1] = prefix .. name .. count
+                local suffix = node.count and (' (' .. node.count .. ')') or '/'
+                lines[#lines + 1] = prefix .. name .. suffix
                 highlight(#prefix, name, open and 'NvimTreeOpenedFolderName' or 'NvimTreeFolderName')
-                highlight(#prefix + #name, count, 'Comment')
+                highlight(#prefix + #name, suffix, 'Comment')
             else
                 prefix = prefix .. (icons[node.status] or node.status) .. ' '
                 local from = node.rename and node.old_path and ' <- ' .. vim.fn.strtrans(node.old_path) or ''
@@ -341,7 +352,7 @@ end
 local function expand_ancestors(panel, repo)
     local parent = repo.parent
     while parent do
-        panel.repo_collapsed[parent.repository] = nil
+        panel.repo_collapsed[parent.directory] = nil
         parent = parent.parent
     end
 end
@@ -372,7 +383,7 @@ end
 
 local function toggle_fold(panel, entry)
     if not entry or not entry.children then return end
-    local folds, key = entry.repository and panel.repo_collapsed or panel.collapsed, row_key(entry)
+    local folds, key = entry.directory and panel.repo_collapsed or panel.collapsed, row_key(entry)
     folds[key] = not folds[key] or nil
     render(panel)
 end
@@ -511,27 +522,32 @@ function M.toggle()
     local editor = layout.editor(tab, vim.api.nvim_get_current_win())
     local reviewed = review.current()
     local path = editor_file(editor)
-    local directory = path and git_files.directory(path) or vim.fn.getcwd()
-    git_files.repositories(directory, function(repository, repositories, err)
+    local directory = vim.fn.getcwd()
+    local buffer = editor and vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(editor))
+    if buffer and vim.fn.isdirectory(buffer) == 1 then directory = buffer
+    elseif path and not vim.fs.relpath(directory, path) then directory = git_files.directory(path) end
+    directory = vim.uv.fs_realpath(directory) or directory
+    git_files.repositories(directory, function(base, repositories, err)
         if opening[tab] ~= request then return end
         opening[tab] = nil
         if vim.api.nvim_get_current_tabpage() ~= tab then return end
         if err then notify(err) end
-        if not repository then
-            if not err then vim.api.nvim_echo({ { 'Not inside a Git repository', 'Comment' } }, false, {}) end
+        if #repositories == 0 then
+            if not err then vim.api.nvim_echo({ { 'No Git repositories found in ' .. directory, 'Comment' } }, false, {}) end
             return
         end
         local anchor = layout.prepare(tab, 'gitstatus', editor)
         if anchor then vim.api.nvim_set_current_win(anchor) end
         vim.cmd('topleft ' .. layout.width('gitstatus') .. 'vnew')
         local tree = require('nvim-tree.api').config.global()
-        local nodes, repo_tree = build_repositories(repositories)
+        local nodes, repo_tree = build_repositories(base, repositories)
         local panel = {
-            tab = tab, root = repository, repositories = nodes, repo_tree = repo_tree, editor = editor,
+            tab = tab, repositories = nodes, repo_tree = repo_tree, editor = editor,
             win = vim.api.nvim_get_current_win(), buf = vim.api.nvim_get_current_buf(),
             rows = {}, row_by_key = {}, collapsed = {}, repo_collapsed = {}, dirty = {}, win_options = {}, renderer = tree.renderer,
         }
-        focus_file(panel, path, reviewed)
+        local enclosing = containing_repository(nodes, directory)
+        panel.root = focus_file(panel, path, reviewed) or (enclosing and enclosing.repository) or repositories[1]
         panel.reveal = 'opening'
         panels[tab] = panel
         vim.w[panel.win].sidebar_width = 40
@@ -550,7 +566,7 @@ function M.toggle()
             panel.win_options[key] = vim.wo[panel.win][key]
             vim.wo[panel.win][key] = value
         end
-        render(panel, repository)
+        render(panel, panel.root)
         layout.finish(tab)
         vim.keymap.set('n', '<Esc>', function() close_panel(panel) end,
             { buffer = panel.buf, silent = true, desc = 'Close Git sidebar' })
