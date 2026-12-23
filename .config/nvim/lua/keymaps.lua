@@ -18,8 +18,12 @@ local function setup()
 
     map('n', '<C-g>', function() require('cfg_history').open() end, { silent = true, desc = 'Line commit / path history' })
 
-    -- Copy selection to the system clipboard.
-    map('v', '<leader>y', '"+y')
+    map('x', '<C-c>', function()
+        vim.cmd('normal! y')
+        local yank = vim.fn.getreginfo('0')
+        -- Send blocks as characterwise text so only whole lines get a trailing newline.
+        vim.fn.setreg('+', yank.regcontents, yank.regtype == 'V' and 'V' or 'v')
+    end, { desc = 'Copy selection to the system clipboard' })
 
     -- Focus the adjacent editor pane or sidebar.
     map('n', '<C-h>', '<Cmd>wincmd h<CR>', { silent = true, desc = 'Focus pane left' })
